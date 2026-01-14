@@ -75,4 +75,4 @@ The application uses **MediaPipe** to detect your hand. Ensure good lighting!
 - Add "Eraser" gesture (e.g., fist).
 
 ---
-Created by your friendly Senior Python Architect.
+Created by Vedang Patankar.
