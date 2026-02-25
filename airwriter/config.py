@@ -8,6 +8,9 @@ CAMERA_ID = 0
 FRAME_WIDTH = 1280
 FRAME_HEIGHT = 720
 FPS = 30
+USE_VIRTUAL_CAM = True # Enable/Disable Virtual Camera Integration
+SHOW_LOCAL_WINDOW = False # Show the old OpenCV window (set to False for purely background operation)
+FLIP_VIRTUAL_CAM = True # Flips output for virtual cam to fix Google Meet's local mirror effect
 
 # Colors (BGR Format for OpenCV)
 COLOR_WHITE = (255, 255, 255)
@@ -31,7 +34,7 @@ ERASER_THICKNESS = 40  # Medial size for eraser
 SMOOTHING_FACTOR = 5  # Number of points to smooth over (deque size)
 
 # Hand Tracking Settings
-MAX_HANDS = 1
+MAX_HANDS = 2
 DETECTION_CONFIDENCE = 0.7
 TRACKING_CONFIDENCE = 0.7
 

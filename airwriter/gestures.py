@@ -12,6 +12,7 @@ class Gesture(Enum):
     WRITE = auto()
     ERASE = auto()
     CHANGE_COLOR = auto()
+    PAN = auto()
 
 class GestureRecognizer:
     def determine_gesture(self, landmarks):
@@ -53,13 +54,13 @@ class GestureRecognizer:
 
         # Gesture Logic:
         
-        # 1. CHANGE COLOR: OK Sign (Thumb + Index touching)
-        if is_ok_sign:
-            return Gesture.CHANGE_COLOR
-
-        # 2. ERASER: Open Palm (All 4 fingers UP - Thumb doesn't matter much)
-        if index_up and middle_up and ring_up and pinky_up:
+        # 1. ERASER: 3 Fingers UP (Index, Middle, Ring UP, Pinky DOWN)
+        if index_up and middle_up and ring_up and not pinky_up:
             return Gesture.ERASE
+
+        # 2. PAN / GRAB: Fist (All 4 fingers DOWN)
+        if not index_up and not middle_up and not ring_up and not pinky_up:
+            return Gesture.PAN
 
         # 3. MOVE / HOVER: Index + Middle UP (Peace Sign)
         if index_up and middle_up and not ring_up:

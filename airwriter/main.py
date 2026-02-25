@@ -1,20 +1,36 @@
 """
 Main Application Entry Point.
-Initializes modules and runs the main loop.
+Initializes modules, GUI, and runs the background processing loop.
 """
 
 import cv2
 import sys
+import threading
+import math
+import time
+
 from airwriter import config
 from airwriter.camera import Camera
 from airwriter.hand_tracker import HandTracker
 from airwriter.gestures import GestureRecognizer, Gesture
 from airwriter.canvas import Canvas
 
-import time
+from airwriter.shared_state import SharedState
+from airwriter.gui import ControlPanel
 
-def main():
-    print("Starting Air Writing Board...")
+try:
+    import pyvirtualcam
+except ImportError:
+    pyvirtualcam = None
+
+try:
+    import mss
+    import numpy as np
+except ImportError:
+    mss = None
+
+def run_camera_loop(state):
+    print("Initializing Camera & Tracking Engine...")
     
     # Initialize implementation modules
     try:
@@ -24,163 +40,213 @@ def main():
         canvas = Canvas(config.FRAME_WIDTH, config.FRAME_HEIGHT)
     except Exception as e:
         print(f"Error initializing modules: {e}")
-        sys.exit(1)
+        state.running = False
+        return
         
-    # State variables
-    current_color_index = 0
-    last_color_switch_time = 0
-    COLOR_SWITCH_DELAY = 0.5 # Seconds
+    sct = mss.mss() if mss is not None else None
     
-    # Brush size control
-    current_brush_size = config.BRUSH_THICKNESS
-    
-    # Hand skeleton visibility toggle
-    show_hand_skeleton = True
-
-    print("System ready.")
-
-    # Initialize window to ensure getWindowProperty works
-    cv2.namedWindow(config.WINDOW_NAME)
-
-    while True:
-        # Check if window was closed (X button)
-        # Note: WND_PROP_VISIBLE returns >= 1 if visible. 
-        # However, checking it at the start of loop is robust given namedWindow.
+    vcam = None
+    if getattr(config, 'USE_VIRTUAL_CAM', True) and pyvirtualcam is not None:
         try:
-            if cv2.getWindowProperty(config.WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
-                break
-        except:
-            pass
+            vcam = pyvirtualcam.Camera(width=config.FRAME_WIDTH, height=config.FRAME_HEIGHT, fps=config.FPS)
+            print(f"Virtual camera started: {vcam.device} ({vcam.width}x{vcam.height} @ {vcam.fps}fps)")
+        except Exception as e:
+            print(f"Warning: Failed to start virtual camera (is OBS installed?). {e}")
+            vcam = None
+
+    print("Background engine running...")
+
+    prev_pan_pos = {}
+    prev_frame_id = None
+    
+    while state.running:
+        # Check GUI states
+        if state.clear_requested:
+            canvas.clear()
+            state.clear_requested = False
+            
+        if state.reset_view_requested:
+            canvas.scale = 1.0
+            canvas.offset_x = (canvas.internal_width - canvas.frame_width) / 2.0
+            canvas.offset_y = (canvas.internal_height - canvas.frame_height) / 2.0
+            state.reset_view_requested = False
+            
+        if state.save_project_path:
+            canvas.save_project(state.save_project_path)
+            print(f"Project saved to {state.save_project_path}")
+            state.save_project_path = None
+            
+        if state.load_project_path:
+            canvas.load_project(state.load_project_path)
+            print(f"Project loaded from {state.load_project_path}")
+            state.load_project_path = None
 
         # 1. Read Camera
         frame, success = cam.read()
-        if not success:
-            print("Failed to read frame.")
-            break
+        if not success or frame is None:
+            time.sleep(0.005)
+            continue
+            
+        # Optimization: Don't process the exact same frame from the webcam repeatedly
+        if id(frame) == prev_frame_id:
+            time.sleep(0.005)
+            continue
+            
+        prev_frame_id = id(frame)
+            
+        # Get background (either screen capture or camera frame)
+        if state.screen_capture_mode and sct is not None:
+            try:
+                # Grab primary monitor (index 1 is usually the main monitor)
+                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                sct_img = sct.grab(monitor)
+                bg_frame = np.array(sct_img)
+                bg_frame = cv2.cvtColor(bg_frame, cv2.COLOR_BGRA2BGR)
+                # Use INTER_NEAREST or INTER_LINEAR for fastest downscaling
+                bg_frame = cv2.resize(bg_frame, (config.FRAME_WIDTH, config.FRAME_HEIGHT), interpolation=cv2.INTER_NEAREST)
+            except Exception as e:
+                print(f"Screen capture failed: {e}")
+                bg_frame = frame.copy()
+        else:
+            bg_frame = frame.copy()
 
-        # 2. Detect Hands
-        frame, results = tracker.find_hands(frame, draw=show_hand_skeleton)
+        # 2. Detect Hands on the raw camera frame
+        _, results = tracker.find_hands(frame, draw=False)  # We draw skeleton manually later
 
-        gesture_detected = Gesture.IDLE
-        fingertip_pos = None
-
-        # 3. Process Logic if hands found
         if results.multi_hand_landmarks:
-            hand_lms = results.multi_hand_landmarks[0]
+            active_hands = []
             
-            # Determine Gesture
-            gesture_detected = recognizer.determine_gesture(hand_lms)
+            # Logic: Slice the results if User disabled Two-Hand Drawing
+            hands_to_process = results.multi_hand_landmarks
+            if not getattr(state, 'two_hand_drawing', False):
+                hands_to_process = hands_to_process[:1] # Only keep the very first detected hand
             
-            # Get Index Fingertip Position (Drawing/Cursor Point)
-            fingertip_pos = tracker.get_landmark_pos(
-                hand_lms, config.FRAME_WIDTH, config.FRAME_HEIGHT, config.INDEX_TIP
-            )
-            cx, cy = fingertip_pos
-            
-            # Get Middle Fingertip Position (For Eraser Sizing if needed, or Palm Center)
-            # For Open Palm Eraser, we use the Middle Finger MCP (Index 9) as the palm center anchor
-            palm_center = tracker.get_landmark_pos(
-                hand_lms, config.FRAME_WIDTH, config.FRAME_HEIGHT, config.MIDDLE_MCP
-            )
+            # First pass: collect hand gestures and positions
+            for i, hand_lms in enumerate(hands_to_process):
+                # Draw skeleton if requested
+                if state.show_skeleton:
+                    tracker._draw_landmarks(bg_frame, hand_lms.landmark)
+                    
+                gesture = recognizer.determine_gesture(hand_lms)
+                cx, cy = tracker.get_landmark_pos(hand_lms, config.FRAME_WIDTH, config.FRAME_HEIGHT, config.INDEX_TIP)
+                palm_cx, palm_cy = tracker.get_landmark_pos(hand_lms, config.FRAME_WIDTH, config.FRAME_HEIGHT, config.MIDDLE_MCP)
+                
+                active_hands.append({
+                    'id': i,
+                    'gesture': gesture,
+                    'pos': (cx, cy),
+                    'palm': (palm_cx, palm_cy)
+                })
+                
+            # Check for zoom (two hands panning/fisting apart)
+            zooming = False
+            if len(active_hands) >= 2:
+                h1, h2 = active_hands[0], active_hands[1]
+                # Pinch Zoom Logic: Distance between two index fingers
+                # We can trigger it if BOTH hands are in "PAN" mode and drawing is enabled
+                if h1['gesture'] == Gesture.PAN and h2['gesture'] == Gesture.PAN and state.drawing_enabled:
+                    zooming = True
+                    dist = math.hypot(h1['pos'][0] - h2['pos'][0], h1['pos'][1] - h2['pos'][1])
+                    cx_center = (h1['pos'][0] + h2['pos'][0]) / 2.0
+                    cy_center = (h1['pos'][1] + h2['pos'][1]) / 2.0
+                    
+                    if 'zoom_dist' in prev_pan_pos:
+                        scale_change = dist / max(1, prev_pan_pos['zoom_dist'])
+                        canvas.zoom(scale_change, cx_center, cy_center)
+                        
+                    prev_pan_pos['zoom_dist'] = dist
+                    
+            if not zooming and 'zoom_dist' in prev_pan_pos:
+                del prev_pan_pos['zoom_dist']
 
-            # 4. Handle Gestures
-            if gesture_detected == Gesture.WRITE:
-                canvas.draw_point(cx, cy, config.COLORS[current_color_index], current_brush_size)
-                # Visual Indicator: Color Circle at Index Tip
-                cv2.circle(frame, (cx, cy), current_brush_size, config.COLORS[current_color_index], cv2.FILLED)
+            # Second pass: Process individual hands
+            current_hand_ids = set()
+            for hand in active_hands:
+                h_id = hand['id']
+                gesture = hand['gesture']
+                cx, cy = hand['pos']
+                current_hand_ids.add(h_id)
                 
-            elif gesture_detected == Gesture.ERASE:
-                # Eraser Mode (Open Palm)
-                erase_x, erase_y = palm_center
-                
-                # Use a larger eraser for palm
-                canvas.erase_point(erase_x, erase_y, config.ERASER_THICKNESS)
-                
-                # Visual Indicator: White outlined circle at palm center
-                cv2.circle(frame, (erase_x, erase_y), config.ERASER_THICKNESS, config.COLOR_WHITE, 2)
-                cv2.putText(frame, "ERASING", (erase_x - 30, erase_y - 50), 
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, config.COLOR_WHITE, 2)
-                           
-            elif gesture_detected == Gesture.CHANGE_COLOR:
-                # Debounce logic
-                current_time = time.time()
-                if current_time - last_color_switch_time > COLOR_SWITCH_DELAY:
-                    current_color_index = (current_color_index + 1) % len(config.COLORS)
-                    last_color_switch_time = current_time
-                
-                # Visual Indicator: Text near Pinch
-                # We use Index Tip (cx, cy) for the indicator location
-                cv2.putText(frame, "OK! COLOR CHANGE", (cx + 20, cy), 
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.7, config.COLORS[current_color_index], 2)
-                
-            else: # IDLE (Move Around / Hover)
-                # Just show cursor so user knows where they are
-                canvas.stop_stroke()
-                cv2.circle(frame, (cx, cy), 5, (200, 200, 200), cv2.FILLED)  # Grey cursor
-                cv2.putText(frame, "MOVE", (cx + 15, cy - 15), 
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+                if zooming:
+                    # Ignore other gestures if we are currently zooming with two hands
+                    canvas.stop_stroke(hand_id=h_id, auto_shape_mode=state.auto_shape_mode)
+                    continue
+
+                if not state.drawing_enabled:
+                    # Ignore drawing/erasing/panning if disabled
+                    canvas.stop_stroke(hand_id=h_id, auto_shape_mode=state.auto_shape_mode)
+                    if h_id in prev_pan_pos: del prev_pan_pos[h_id]
+                    # We can still show the tracker/cursor 
+                    cv2.circle(bg_frame, (cx, cy), 5, (200, 200, 200), cv2.FILLED)
+                    continue
+
+                if gesture == Gesture.WRITE:
+                    canvas.draw_point(cx, cy, config.COLORS[state.current_color_index], state.brush_size, hand_id=h_id, auto_shape_mode=state.auto_shape_mode)
+                    cv2.circle(bg_frame, (cx, cy), state.brush_size, config.COLORS[state.current_color_index], cv2.FILLED)
+                    if h_id in prev_pan_pos: del prev_pan_pos[h_id]
+                    
+                elif gesture == Gesture.ERASE:
+                    canvas.stop_stroke(hand_id=h_id, auto_shape_mode=state.auto_shape_mode)
+                    erase_x, erase_y = hand['palm']
+                    canvas.erase_point(erase_x, erase_y, config.ERASER_THICKNESS, hand_id=h_id)
+                    cv2.circle(bg_frame, (erase_x, erase_y), config.ERASER_THICKNESS, config.COLOR_WHITE, 2)
+                    if h_id in prev_pan_pos: del prev_pan_pos[h_id]
+                    
+                elif gesture == Gesture.PAN:
+                    canvas.stop_stroke(hand_id=h_id, auto_shape_mode=state.auto_shape_mode)
+                    cv2.circle(bg_frame, (cx, cy), 10, (100, 255, 100), cv2.FILLED)
+                    if h_id in prev_pan_pos:
+                        dx = cx - prev_pan_pos[h_id][0]
+                        dy = cy - prev_pan_pos[h_id][1]
+                        canvas.pan(dx, dy)
+                    prev_pan_pos[h_id] = (cx, cy)
+                                               
+                else: # IDLE
+                    canvas.stop_stroke(hand_id=h_id, auto_shape_mode=state.auto_shape_mode)
+                    cv2.circle(bg_frame, (cx, cy), 5, (200, 200, 200), cv2.FILLED)
+                    if h_id in prev_pan_pos: del prev_pan_pos[h_id]
+                    
+            # Stop stroke for any hand that disappeared
+            for old_id in list(canvas.current_stroke.keys()):
+                if old_id not in current_hand_ids:
+                    canvas.stop_stroke(hand_id=old_id, auto_shape_mode=state.auto_shape_mode)
+                    if old_id in prev_pan_pos: del prev_pan_pos[old_id]
                 
         else:
-            canvas.stop_stroke()
+            # Stop all strokes if hands lost
+            for h_id in list(canvas.current_stroke.keys()):
+                canvas.stop_stroke(hand_id=h_id, auto_shape_mode=state.auto_shape_mode)
+            prev_pan_pos.clear()
 
-        # 5. Merge Canvas and Frame
-        final_frame = canvas.merge_with_frame(frame)
-        
-        # 6. Draw UI Layer
-        
-        # Draw Color Palette Header
-        for i, color in enumerate(config.COLORS):
-            x1 = 10 + i * 60
-            y1 = 10
-            x2 = x1 + 50
-            y2 = 60
-            
-            # Highlight selected color
-            thickness = -1 # Filled
-            if i == current_color_index:
-                cv2.rectangle(final_frame, (x1-3, y1-3), (x2+3, y2+3), config.COLOR_WHITE, 3)
+        # 5. Merge Canvas and Frame (bg_frame is webcam or screen capture)
+        final_frame = canvas.merge_with_frame(bg_frame)
+
+        # 6. Send directly to Virtual Camera
+        if vcam is not None:
+            try:
+                rgb_frame = cv2.cvtColor(final_frame, cv2.COLOR_BGR2RGB)
+                if getattr(config, 'FLIP_VIRTUAL_CAM', True): # Mirror compensation
+                    rgb_frame = cv2.flip(rgb_frame, 1)
                 
-            cv2.rectangle(final_frame, (x1, y1), (x2, y2), color, thickness)
-            
-        # Draw Guidelines
-        y_text = 100
-        for line in config.GUIDELINES:
-            cv2.putText(final_frame, line, (10, y_text), 
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 2)
-            y_text += 30
-
-        # Status Text
-        status_text = f"Mode: {gesture_detected.name}"
-        cv2.putText(final_frame, status_text, (config.FRAME_WIDTH - 250, 40), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 1, config.COLOR_MAGENTA, 2)
-        
-        # Brush Size Indicator
-        brush_text = f"Brush: {current_brush_size}px"
-        cv2.putText(final_frame, brush_text, (config.FRAME_WIDTH - 250, 80), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 2)
-
-        # 7. Show Result
-        cv2.imshow(config.WINDOW_NAME, final_frame)
-
-        # 8. Handle Keyboard Input
-        key = cv2.waitKey(1)
-        
-        if key == 27: # ESC - Exit
-            break
-        elif key == ord('s') or key == ord('S'): # Save
-            filename = canvas.save_to_file()
-            print(f"✅ Saved drawing to: {filename}")
-        elif key == ord('+') or key == ord('='): # Increase brush size
-            current_brush_size = min(current_brush_size + 2, config.MAX_BRUSH_THICKNESS)
-        elif key == ord('-') or key == ord('_'): # Decrease brush size
-            current_brush_size = max(current_brush_size - 2, config.MIN_BRUSH_THICKNESS)
-        elif key == ord('h') or key == ord('H'): # Toggle hand skeleton
-            show_hand_skeleton = not show_hand_skeleton
+                vcam.send(rgb_frame)
+            except Exception:
+                pass # Ignore if frame send fails
 
     # Cleanup
+    if vcam is not None:
+        vcam.close()
     cam.release()
-    cv2.destroyAllWindows()
-    print("Exited cleanly.")
+    print("Background engine stopped cleanly.")
+
+def main():
+    state = SharedState()
+    
+    bg_thread = threading.Thread(target=run_camera_loop, args=(state,), daemon=True)
+    bg_thread.start()
+    
+    print("Launching Tkinter GPU Control Panel...")
+    app = ControlPanel(state)
+    app.mainloop()
 
 if __name__ == "__main__":
     main()
